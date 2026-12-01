@@ -1,3 +1,13 @@
-local_data/
+# Local Python environments & cache
 .venv/
+.venv_backup_*/
 __pycache__/
+*.py[cod]
+
+# Local DB, uploaded PDF and backups
+local_data/
+*.backup_*
+
+# macOS
+.DS_Store
+__MACOSX/

@@ -1,33 +1,48 @@
 import csv
 import io
-from fastapi.responses import Response
-
 import json
-from typing import Literal
-
-from pydantic import BaseModel, Field
-
 import sqlite3
 from pathlib import Path
+from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Path as ApiPath, Query
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
 
-app = FastAPI(title="Card Cherry Backend")
 
-# 데이터베이스 위치
+# Swagger 기능 그룹. 프런트엔드는 01~04번을 사용합니다.
+API_TAGS = [
+    {"name": "01. PDF 문서 관리", "description": "PDF 업로드, 문서 목록, 원본 PDF 파일 조회"},
+    {"name": "02. AI 분석", "description": "분석 요청과 상태 조회 (실제 AI 자동 실행은 아직 미연동)"},
+    {"name": "03. 원문·조건 조회", "description": "문서 상세, 원문 블록과 추출 조건 조회"},
+    {"name": "04. 검토·CSV", "description": "조건 수정·검토 이력·CSV 다운로드"},
+    {"name": "05. 개발자용 API", "description": "추출 JSON 수신, run_id 기반 검토 및 규칙·모델 결과 비교"},
+    {"name": "06. 서버 상태", "description": "FastAPI 연결 상태"},
+]
+
+app = FastAPI(
+    title="카드봐줘체리 | 백엔드 API",
+    description=(
+        "프런트엔드 연동용 API는 **01~04번** 그룹에 있습니다. "
+        "PDF 업로드와 분석 요청 접수는 가능하지만, **규칙·AI 모델 자동 분석은 아직 연결 전**입니다. "
+        "추출 결과는 개발자용 수신 API를 통해 별도로 등록할 수 있습니다. "
+        "document_id=문서, analysis_id=분석 요청, run_id=추출 실행입니다."
+    ),
+    openapi_tags=API_TAGS,
+)
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "local_data" / "card_cherry.db"
 
 
-# DB 연결 함수
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
+
 def get_latest_review(run_id: str):
     conn = get_db()
-
     try:
         row = conn.execute(
             """
@@ -38,7 +53,7 @@ def get_latest_review(run_id: str):
             ORDER BY revision DESC
             LIMIT 1
             """,
-            (run_id,)
+            (run_id,),
         ).fetchone()
 
         if row is None:
@@ -51,40 +66,54 @@ def get_latest_review(run_id: str):
             "review_status": row["review_status"],
             "items": json.loads(row["items_json"]),
             "reason": row["reason"],
-            "created_at": row["created_at"]
+            "created_at": row["created_at"],
         }
-
     finally:
         conn.close()
 
-# 서버 실행 확인
-@app.get("/health")
+
+# ① 서버 상태 확인: 별도 입력 없이 Execute
+@app.get(
+    "/health",
+    tags=["06. 서버 상태"],
+    summary="서버 정상 작동 확인",
+    description="입력값 없이 실행합니다. `{'status': 'ok'}`가 나오면 서버가 작동 중입니다.",
+)
 def health():
     return {"status": "ok"}
 
 
-# 저장된 문서 목록 조회
-@app.get("/api/documents")
+# ② 문서 목록 조회: 별도 입력 없이 Execute
+@app.get(
+    "/api/documents",
+    tags=["01. PDF 문서 관리"],
+    summary="저장된 카드 문서 목록 조회",
+    description="DB에 등록된 문서 ID와 데이터 출처를 보여줍니다. `synthetic`은 테스트용 가상 데이터라는 의미입니다.",
+)
 def get_documents():
+    # DOCUMENT_VIEWS_STEP3: get_documents
+    from document_views import get_document_list
+    return get_document_list()
+
+
+# ③ 특정 추출 실행 조회
+@app.get(
+    "/api/runs/{run_id}",
+    tags=["05. 개발자용 API"],
+    summary="원문·최초 추출 결과·최신 검토 결과 조회",
+    description=(
+        "`run_id`에 예시로 `SYN-R001`을 입력합니다. "
+        "`blocks`는 원문, `original_predictions`는 최초 추출값, "
+        "`latest_review`는 사람이 마지막으로 저장한 검토값입니다."
+    ),
+)
+def get_run(
+    run_id: str = ApiPath(description="조회할 추출 실행 ID (예: SYN-R001)"),
+):
     conn = get_db()
-
     try:
-        rows = conn.execute(
-            "SELECT document_id, data_origin FROM documents"
-        ).fetchall()
-
-        return [dict(row) for row in rows]
-
-    finally:
-        conn.close()
-# 특정 추출 실행의 원문과 최초 예측 결과 조회
-@app.get("/api/runs/{run_id}")
-def get_run(run_id: str):
-    conn = get_db()
-
-    try:
-        # 1. 실행 정보와 문서 출처 조회
-        run = conn.execute("""
+        run = conn.execute(
+            """
             SELECT r.run_id, r.document_id,
                    r.offset_unit, r.extractor_type,
                    d.data_origin
@@ -92,24 +121,28 @@ def get_run(run_id: str):
             JOIN documents AS d
               ON r.document_id = d.document_id
             WHERE r.run_id = ?
-        """, (run_id,)).fetchone()
+            """,
+            (run_id,),
+        ).fetchone()
 
         if run is None:
             raise HTTPException(
                 status_code=404,
-                detail="해당 추출 실행을 찾을 수 없습니다."
+                detail="해당 추출 실행을 찾을 수 없습니다.",
             )
 
-        # 2. 문서 원문 블록 조회
-        blocks = conn.execute("""
+        blocks = conn.execute(
+            """
             SELECT block_id, text
             FROM blocks
             WHERE document_id = ?
             ORDER BY block_id
-        """, (run["document_id"],)).fetchall()
+            """,
+            (run["document_id"],),
+        ).fetchall()
 
-        # 3. 최초 추출 결과 조회
-        predictions = conn.execute("""
+        predictions = conn.execute(
+            """
             SELECT p.id, p.block_id, p.label,
                    p.start_offset, p.end_offset,
                    p.raw_text
@@ -119,9 +152,10 @@ def get_run(run_id: str):
             WHERE p.run_id = ?
               AND b.document_id = ?
             ORDER BY p.id
-        """, (run_id, run["document_id"])).fetchall()
+            """,
+            (run_id, run["document_id"]),
+        ).fetchall()
 
-        # 4. JSON 응답 반환
         return {
             "run_id": run["run_id"],
             "document_id": run["document_id"],
@@ -129,144 +163,193 @@ def get_run(run_id: str):
             "offset_unit": run["offset_unit"],
             "extractor_type": run["extractor_type"],
             "blocks": [dict(row) for row in blocks],
-            "original_predictions": [
-                dict(row) for row in predictions
-            ],
-            "latest_review": get_latest_review(run_id)
+            "original_predictions": [dict(row) for row in predictions],
+            "latest_review": get_latest_review(run_id),
         }
-
     finally:
         conn.close()
 
-# 검토한 조건 하나의 데이터 구조
+
 class ReviewItem(BaseModel):
-    prediction_id: int
-    reviewed_value: str | None
+    prediction_id: int = Field(
+        description="검토할 최초 예측 결과의 ID. 추출 결과 조회 API의 original_predictions에서 id를 확인하세요."
+    )
+    reviewed_value: str | None = Field(
+        description="사람이 확인하거나 수정한 최종 값. 값이 없으면 null을 사용할 수 있습니다."
+    )
     condition_status: Literal[
-        "extracted", "unknown",
-        "explicit_none", "needs_review"
-    ]
+        "extracted", "unknown", "explicit_none", "needs_review"
+    ] = Field(
+        description=(
+            "조건 상태: extracted=추출됨, unknown=미확인, "
+            "explicit_none=명시적으로 없음, needs_review=추가 확인 필요"
+        )
+    )
 
 
-# 검토 저장 요청 구조
 class ReviewRequest(BaseModel):
-    base_revision: int = Field(ge=0)
+    base_revision: int = Field(
+        ge=0,
+        description="현재 저장된 최신 검토 버전 번호. 검토 이력이 전혀 없다면 0으로 입력합니다.",
+    )
     review_status: Literal[
         "draft", "in_review", "modified"
-    ]
-    reason: str | None = None
-    items: list[ReviewItem]
+    ] = Field(
+        description="검토 진행 상태: draft=초안, in_review=검토 중, modified=수정됨"
+    )
+    reason: str | None = Field(
+        default=None,
+        description="이번 검토를 저장한 이유나 수정 메모 (선택 사항)",
+    )
+    items: list[ReviewItem] = Field(
+        description="해당 run_id의 모든 예측 ID를 하나씩 포함해야 합니다."
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "base_revision": 2,
+                    "review_status": "modified",
+                    "reason": "할인 조건 확인 후 수정",
+                    "items": [
+                        {
+                            "prediction_id": 1,
+                            "reviewed_value": "편의점",
+                            "condition_status": "extracted",
+                        },
+                        {
+                            "prediction_id": 2,
+                            "reviewed_value": "10% 할인",
+                            "condition_status": "extracted",
+                        },
+                    ],
+                }
+            ]
+        }
+    }
 
 
-# 새 검토 버전 저장 API
-@app.post("/api/runs/{run_id}/reviews")
-def save_review(run_id: str, request: ReviewRequest):
+# ④ 검토 결과 저장: 이 API는 실제로 DB의 검토 버전을 추가함
+@app.post(
+    "/api/runs/{run_id}/reviews",
+    tags=["05. 개발자용 API"],
+    summary="검토한 조건 저장 (새 검토 버전 생성)",
+    description=(
+        "사용자가 수정한 조건을 새로운 검토 버전으로 저장합니다. "
+        "`run_id`에는 예: `SYN-R001`을 입력합니다. "
+        "**중요:** `base_revision`은 현재 최신 검토 버전과 같아야 하며, "
+        "`items`에는 해당 실행의 모든 예측 ID가 들어가야 합니다. "
+        "아래 예시의 ID와 버전 번호는 현재 DB 상태에 맞게 바꾸세요. "
+        "이 API를 실행하면 DB 내용이 변경됩니다."
+    ),
+)
+def save_review(
+    request: ReviewRequest,
+    run_id: str = ApiPath(description="검토 결과를 저장할 실행 ID (예: SYN-R001)"),
+):
     conn = get_db()
-
     try:
-        # 동시에 수정할 때 충돌하지 않도록 잠금
         conn.execute("BEGIN IMMEDIATE")
 
-        # 실행 ID 존재 여부 확인
         run = conn.execute(
             "SELECT run_id FROM runs WHERE run_id = ?",
-            (run_id,)
+            (run_id,),
         ).fetchone()
-
         if run is None:
             raise HTTPException(404, "실행 ID가 없습니다.")
 
-        # 최신 검토 버전 확인
-        row = conn.execute("""
+        row = conn.execute(
+            """
             SELECT COALESCE(MAX(revision), 0)
             FROM reviews WHERE run_id = ?
-        """, (run_id,)).fetchone()
-
+            """,
+            (run_id,),
+        ).fetchone()
         latest = row[0]
 
         if request.base_revision != latest:
-            raise HTTPException(
-                409, "검토 버전이 충돌했습니다."
-            )
+            raise HTTPException(409, "검토 버전이 충돌했습니다.")
 
-        # 해당 실행의 모든 예측 ID 확인
         expected = [
-            row[0] for row in conn.execute(
+            row[0]
+            for row in conn.execute(
                 "SELECT id FROM predictions WHERE run_id = ?",
-                (run_id,)
+                (run_id,),
             ).fetchall()
         ]
-
-        received = [
-            item.prediction_id for item in request.items
-        ]
+        received = [item.prediction_id for item in request.items]
 
         if sorted(expected) != sorted(received):
-            raise HTTPException(
-                422, "검토 대상 조건 ID가 일치하지 않습니다."
-            )
+            raise HTTPException(422, "검토 대상 조건 ID가 일치하지 않습니다.")
 
-        # 새 검토 버전 생성
         revision = latest + 1
-
         items_json = json.dumps(
             [item.model_dump() for item in request.items],
-            ensure_ascii=False
+            ensure_ascii=False,
         )
 
-        conn.execute("""
+        conn.execute(
+            """
             INSERT INTO reviews
             (run_id, revision, base_revision,
              review_status, items_json, reason)
             VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            run_id,
-            revision,
-            request.base_revision,
-            request.review_status,
-            items_json,
-            request.reason
-        ))
-
+            """,
+            (
+                run_id,
+                revision,
+                request.base_revision,
+                request.review_status,
+                items_json,
+                request.reason,
+            ),
+        )
         conn.commit()
 
         return {
             "run_id": run_id,
             "revision": revision,
             "review_status": request.review_status,
-            "message": "검토 결과 저장 완료"
+            "message": "검토 결과 저장 완료",
         }
-
     except Exception:
         conn.rollback()
         raise
-
     finally:
         conn.close()
 
-# 저장된 검토 결과 조회 API
-@app.get("/api/runs/{run_id}/reviews/{revision}")
-def get_review(run_id: str, revision: int):
-    conn = get_db()
 
+# ⑤ 검토 버전 조회
+@app.get(
+    "/api/runs/{run_id}/reviews/{revision}",
+    tags=["05. 개발자용 API"],
+    summary="특정 검토 버전의 수정 내용 조회",
+    description="예시: `run_id=SYN-R001`, `revision=1`. 과거 검토 버전을 조회하며 DB는 수정하지 않습니다.",
+)
+def get_review(
+    run_id: str = ApiPath(description="검토 실행 ID (예: SYN-R001)"),
+    revision: int = ApiPath(ge=1, description="불러올 검토 버전 번호 (예: 1 또는 2)"),
+):
+    conn = get_db()
     try:
-        # DB에서 해당 검토 버전 찾기
-        review = conn.execute("""
+        review = conn.execute(
+            """
             SELECT run_id, revision, base_revision,
                    review_status, items_json,
                    reason, created_at
             FROM reviews
             WHERE run_id = ? AND revision = ?
-        """, (run_id, revision)).fetchone()
+            """,
+            (run_id, revision),
+        ).fetchone()
 
-        # 저장된 검토 결과가 없는 경우
         if review is None:
             raise HTTPException(
                 status_code=404,
-                detail="해당 검토 결과를 찾을 수 없습니다."
+                detail="해당 검토 결과를 찾을 수 없습니다.",
             )
 
-        # 저장된 JSON 문자열을 다시 데이터로 변환
         return {
             "run_id": review["run_id"],
             "revision": review["revision"],
@@ -274,128 +357,138 @@ def get_review(run_id: str, revision: int):
             "review_status": review["review_status"],
             "reason": review["reason"],
             "created_at": review["created_at"],
-            "items": json.loads(review["items_json"])
+            "items": json.loads(review["items_json"]),
         }
-
     finally:
         conn.close()
 
-# 검토한 결과를 CSV 파일로 다운로드
-@app.get("/api/runs/{run_id}/reviews/{revision}/export.csv")
-def export_review_csv(run_id: str, revision: int):
-    conn = get_db()
 
+# ⑥ CSV 파일 내려받기
+@app.get(
+    "/api/runs/{run_id}/reviews/{revision}/export.csv",
+    tags=["05. 개발자용 API"],
+    summary="검토한 결과를 CSV 파일로 다운로드",
+    description="예시: `run_id=SYN-R001`, `revision=2`. 검토한 조건과 최초 예측값을 CSV로 내려받습니다.",
+)
+def export_review_csv(
+    run_id: str = ApiPath(description="내보낼 검토 실행 ID (예: SYN-R001)"),
+    revision: int = ApiPath(ge=1, description="내보낼 검토 버전 번호 (예: 2)"),
+):
+    conn = get_db()
     try:
-        # 1. 저장된 검토 버전 가져오기
-        review = conn.execute("""
+        review = conn.execute(
+            """
             SELECT items_json, review_status
             FROM reviews
             WHERE run_id = ? AND revision = ?
-        """, (run_id, revision)).fetchone()
+            """,
+            (run_id, revision),
+        ).fetchone()
 
         if review is None:
-            raise HTTPException(
-                status_code=404,
-                detail="검토 결과를 찾을 수 없습니다."
-            )
+            raise HTTPException(404, "검토 결과를 찾을 수 없습니다.")
 
-        # 2. 최초 AI 추출 결과 가져오기
-        predictions = conn.execute("""
+        predictions = conn.execute(
+            """
             SELECT id, block_id, label, raw_text
             FROM predictions
             WHERE run_id = ?
             ORDER BY id
-        """, (run_id,)).fetchall()
+            """,
+            (run_id,),
+        ).fetchall()
 
-        # 3. 검토 결과를 prediction_id 기준으로 연결
         items = {
             item["prediction_id"]: item
             for item in json.loads(review["items_json"])
         }
 
-        # 4. CSV 내용 생성
         output = io.StringIO()
         writer = csv.writer(output)
-
-        writer.writerow([
-            "run_id",
-            "revision",
-            "block_id",
-            "label",
-            "original_value",
-            "reviewed_value",
-            "condition_status",
-            "review_status"
-        ])
+        writer.writerow(
+            [
+                "run_id", "revision", "block_id", "label",
+                "original_value", "reviewed_value",
+                "condition_status", "review_status",
+            ]
+        )
 
         for prediction in predictions:
             item = items[prediction["id"]]
+            writer.writerow(
+                [
+                    run_id,
+                    revision,
+                    prediction["block_id"],
+                    prediction["label"],
+                    prediction["raw_text"],
+                    item["reviewed_value"],
+                    item["condition_status"],
+                    review["review_status"],
+                ]
+            )
 
-            writer.writerow([
-                run_id,
-                revision,
-                prediction["block_id"],
-                prediction["label"],
-                prediction["raw_text"],
-                item["reviewed_value"],
-                item["condition_status"],
-                review["review_status"]
-            ])
-
-        # 5. 한글이 엑셀에서 깨지지 않도록 인코딩
         csv_data = output.getvalue().encode("utf-8-sig")
-
-        # 6. CSV 파일 응답
         return Response(
             content=csv_data,
             media_type="text/csv",
             headers={
                 "Content-Disposition":
                     f'attachment; filename="review_v{revision}.csv"'
-            }
+            },
         )
-
     finally:
         conn.close()
 
 
-# 규칙 기반 결과와 AI 모델 결과 비교
-@app.get("/api/comparisons/extractions")
-def compare_extractions(rule_run_id: str, model_run_id: str):
+# ⑦ 규칙 기반 추출과 AI 모델 추출 비교 (카드 두 개 비교 아님)
+@app.get(
+    "/api/comparisons/extractions",
+    tags=["05. 개발자용 API"],
+    summary="규칙 기반 추출과 AI 모델 추출의 일치·차이 확인",
+    description=(
+        "동일한 문서를 규칙과 AI 모델이 각각 추출했을 때의 결과를 비교합니다. "
+        "예시: `rule_run_id=SYN-RULE-001`, `model_run_id=SYN-MODEL-001`. "
+        "`matching`=둘 다 추출, `rule_only`=규칙만 추출, `model_only`=모델만 추출. "
+        "**서로 다른 카드 상품 두 개를 비교하는 기능은 아닙니다.**"
+    ),
+)
+def compare_extractions(
+    rule_run_id: str = Query(description="규칙 기반 추출 실행 ID (예: SYN-RULE-001)"),
+    model_run_id: str = Query(description="AI 모델 추출 실행 ID (예: SYN-MODEL-001)"),
+):
     conn = get_db()
-
     try:
-        # 1. 두 실행 정보 조회
         rule_run = conn.execute(
-            """SELECT document_id, offset_unit, extractor_type
-               FROM runs WHERE run_id = ?""",
-            (rule_run_id,)
+            """
+            SELECT document_id, offset_unit, extractor_type
+            FROM runs WHERE run_id = ?
+            """,
+            (rule_run_id,),
         ).fetchone()
-
         model_run = conn.execute(
-            """SELECT document_id, offset_unit, extractor_type
-               FROM runs WHERE run_id = ?""",
-            (model_run_id,)
+            """
+            SELECT document_id, offset_unit, extractor_type
+            FROM runs WHERE run_id = ?
+            """,
+            (model_run_id,),
         ).fetchone()
 
         if rule_run is None or model_run is None:
             raise HTTPException(404, "실행 ID를 찾을 수 없습니다.")
 
-        # 2. 올바른 추출 방식인지 확인
-        if (rule_run["extractor_type"] != "rule" or
-                model_run["extractor_type"] != "model"):
-            raise HTTPException(
-                400, "규칙 실행과 모델 실행을 각각 선택해야 합니다."
-            )
+        if (
+            rule_run["extractor_type"] != "rule"
+            or model_run["extractor_type"] != "model"
+        ):
+            raise HTTPException(400, "규칙 실행과 모델 실행을 각각 선택해야 합니다.")
 
-        # 3. 같은 문서와 위치 기준인지 확인
         if rule_run["document_id"] != model_run["document_id"]:
             raise HTTPException(400, "서로 다른 문서입니다.")
 
         if rule_run["offset_unit"] != model_run["offset_unit"]:
             raise HTTPException(400, "문자 위치 기준이 다릅니다.")
 
-        # 4. 각 실행의 최초 추출 결과 조회
         def get_spans(run_id):
             rows = conn.execute(
                 """
@@ -404,16 +497,15 @@ def compare_extractions(rule_run_id: str, model_run_id: str):
                 FROM predictions
                 WHERE run_id = ?
                 """,
-                (run_id,)
+                (run_id,),
             ).fetchall()
-
             return {
                 (
                     row["block_id"],
                     row["label"],
                     row["start_offset"],
                     row["end_offset"],
-                    row["raw_text"]
+                    row["raw_text"],
                 )
                 for row in rows
             }
@@ -421,7 +513,6 @@ def compare_extractions(rule_run_id: str, model_run_id: str):
         rule_spans = get_spans(rule_run_id)
         model_spans = get_spans(model_run_id)
 
-        # 5. 두 결과 비교
         matching = rule_spans & model_spans
         rule_only = rule_spans - model_spans
         model_only = model_spans - rule_spans
@@ -433,7 +524,7 @@ def compare_extractions(rule_run_id: str, model_run_id: str):
                     "label": s[1],
                     "start": s[2],
                     "end": s[3],
-                    "text": s[4]
+                    "text": s[4],
                 }
                 for s in sorted(spans)
             ]
@@ -444,8 +535,19 @@ def compare_extractions(rule_run_id: str, model_run_id: str):
             "model_run_id": model_run_id,
             "matching": format_spans(matching),
             "rule_only": format_spans(rule_only),
-            "model_only": format_spans(model_only)
+            "model_only": format_spans(model_only),
         }
-
     finally:
         conn.close()
+
+# 원본 PDF 업로드·조회 API 추가
+from pdf_routes import router as pdf_router
+app.include_router(pdf_router)
+
+# 분석 요청·진행 상태·실제 추출 JSON 수신
+from analysis_routes import router as analysis_router
+app.include_router(analysis_router)
+
+# DOCUMENT_REVIEW_STEP4
+from document_review_routes import router as document_review_router
+app.include_router(document_review_router)
