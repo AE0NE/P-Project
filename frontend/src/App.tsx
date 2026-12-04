@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { OriginalTextPanel, type SourceBlock } from './components/OriginalTextPanel'
 import { PdfPanelViewer } from './components/PdfPanelViewer'
+import { createCardDemoPdf, demoWait } from './services/cardDemo'
+import { CardDocumentSelector, type CardDocumentOption, type PdfRequestStatus } from './components/CardDocumentSelector'
 import {
   analyzePdfDocument,
   downloadReviewCsv,
@@ -109,6 +111,13 @@ const SYNTHETIC_ANALYSIS_TEMPLATE: DocumentRecord = {
       },
     ],
 }
+
+// Figma Make UI preview only. Replace with real card data during API integration.
+const PREVIEW_CARDS: CardDocumentOption[] = [
+  { document_id: 'CARD-DAILY-CHECK', name: '데일리 체크', issuer: '가온카드' },
+  { document_id: 'CARD-LIFE-PLUS', name: '라이프 플러스', issuer: '나래카드' },
+  { document_id: 'CARD-MOBILITY-REWARD', name: '모빌리티 리워드', issuer: '다온카드' },
+]
 
 const STATUS_OPTIONS: ReviewStatus[] = ['검토 전', '검토 필요', '검토 완료']
 
@@ -272,6 +281,12 @@ export default function App() {
   const [hasSavedResult, setHasSavedResult] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
+  const [selectedCardDocumentId, setSelectedCardDocumentId] = useState<string | null>(null)
+  const [cardPreviewNotice, setCardPreviewNotice] = useState(false)
+  const [cardPdfStatus, setCardPdfStatus] = useState<PdfRequestStatus>('idle')
+  const cardDemoBusyRef = useRef(false)
+  const demoAttemptsRef = useRef(new Set<string>())
+  const cardDemoEnabled = import.meta.env.DEV && import.meta.env.VITE_CARD_DEMO === 'true'
 
   const hasChanges = Object.keys(draft).length > 0
   const selectedCondition =
@@ -304,8 +319,11 @@ export default function App() {
     fileInputRef.current?.click()
   }
 
-  const processFile = async (file: File) => {
+  const processFile = async (file: File, isCardDemo = false) => {
     const operationId = ++operationIdRef.current
+    setSelectedCardDocumentId(null)
+    setCardPreviewNotice(false)
+    setCardPdfStatus('idle')
     resetReviewState()
     setErrorMessage('')
     setProcessingFileName(file.name)
@@ -329,19 +347,20 @@ export default function App() {
         document: file.name,
         documentId: upload.id,
         version: '업로드 문서',
-        source: '업로드 PDF · 개발용 합성 분석 결과',
+        source: isCardDemo ? '카드 데모 · 개발용 합성 분석 결과' : '업로드 PDF · 개발용 합성 분석 결과',
         pdfUrl,
         sourceBlocks: SYNTHETIC_ANALYSIS_TEMPLATE.sourceBlocks.map((block) => {
           const analyzedBlock = analysis.sourceBlocks.find((item) => item.blockId === block.blockId)
           return {
             ...block,
             text: analyzedBlock?.text ?? block.text,
-            page: analyzedBlock?.page ?? null,
+            page: isCardDemo ? 1 : analyzedBlock?.page ?? null,
           }
         }),
       }
       setDocuments((current) => [...current, analyzedDocument])
       setActiveDocument(analyzedDocument)
+      if (isCardDemo) setPreviewBlock(analyzedDocument.sourceBlocks[0])
       setScreenState('complete')
     } catch (error) {
       if (operationId !== operationIdRef.current) return
@@ -352,7 +371,35 @@ export default function App() {
     }
   }
 
+  const startCardDemo = async () => {
+    const card = PREVIEW_CARDS.find((item) => item.document_id === selectedCardDocumentId)
+    if (!card || cardDemoBusyRef.current) return
+    if (!cardDemoEnabled) {
+      setCardPreviewNotice(true)
+      return
+    }
+    cardDemoBusyRef.current = true
+    setCardPreviewNotice(false)
+    setCardPdfStatus('loading')
+    try {
+      await demoWait(900)
+      if (card.document_id === 'CARD-MOBILITY-REWARD' && !demoAttemptsRef.current.has(card.document_id)) {
+        demoAttemptsRef.current.add(card.document_id)
+        throw new Error('Demo request failure')
+      }
+      const pdf = createCardDemoPdf(card.document_id, card.name ?? card.document_id)
+      setCardPdfStatus('success')
+      await demoWait(800)
+      await processFile(pdf, true)
+    } catch {
+      setCardPdfStatus('error')
+    } finally {
+      cardDemoBusyRef.current = false
+    }
+  }
+
   const requestFileUpload = (file: File) => {
+    if (cardDemoBusyRef.current) return
     if (hasChanges) {
       setPendingAction({ type: 'upload', file })
       return
@@ -371,7 +418,7 @@ export default function App() {
   }
 
   const requestDocumentChange = (documentId: string) => {
-    if (!documentId || documentId === activeDocument?.id) return
+    if (cardDemoBusyRef.current || !documentId || documentId === activeDocument?.id) return
     if (hasChanges) {
       setPendingAction({ type: 'select', documentId })
       return
@@ -500,6 +547,7 @@ export default function App() {
 
   const isProcessing = screenState === 'uploading' || screenState === 'analyzing'
   const showReview = screenState === 'complete' && activeDocument
+  const isCardDemoBusy = cardPdfStatus === 'loading' || cardPdfStatus === 'success'
 
   return (
     <div className="app-shell">
@@ -521,7 +569,7 @@ export default function App() {
             <span>현재 문서</span>
             <select
               value={showReview ? activeDocument.id : ''}
-              disabled={isProcessing}
+              disabled={isProcessing || isCardDemoBusy}
               onChange={(event) => requestDocumentChange(event.target.value)}
             >
               <option value="" disabled>
@@ -560,13 +608,15 @@ export default function App() {
                 다른 파일 업로드
               </button>
             ) : (
-              <p>{isProcessing ? '문서 처리 중' : 'PDF 상품설명서'}</p>
+              <button className="panel-action" type="button" onClick={openFilePicker} disabled={isProcessing || isCardDemoBusy}>
+                PDF 직접 업로드
+              </button>
             )}
           </div>
 
           {(screenState === 'empty' || screenState === 'error') && (
             <div
-              className={`upload-zone ${isDragging ? 'is-dragging' : ''} ${screenState === 'error' ? 'has-error' : ''}`}
+              className={`document-entry ${isDragging ? 'is-dragging' : ''}`}
               onDragEnter={(event) => {
                 event.preventDefault()
                 setIsDragging(true)
@@ -577,21 +627,34 @@ export default function App() {
               }}
               onDrop={handleDrop}
             >
-              <div className="empty-icon">
-                <DocumentIcon />
-              </div>
-              <h2>{screenState === 'error' ? '문서를 처리하지 못했습니다' : '카드 상품설명서를 업로드하세요'}</h2>
-              <p>
-                {screenState === 'error'
-                  ? errorMessage
-                  : isDragging
-                    ? '이곳에 PDF 파일을 놓아주세요'
-                    : 'PDF 파일을 끌어다 놓거나 파일을 선택해 주세요'}
-              </p>
-              <button className="upload-button" type="button" onClick={openFilePicker}>
-                {screenState === 'error' ? '다시 시도' : '파일 선택'}
-              </button>
-              <small>PDF 파일 · 최대 20MB</small>
+              <CardDocumentSelector
+                documents={PREVIEW_CARDS}
+                selectedDocumentId={selectedCardDocumentId}
+                listStatus="success"
+                pdfStatus={cardPdfStatus}
+                onSelect={(documentId) => {
+                  if (cardDemoBusyRef.current) return
+                  setSelectedCardDocumentId(documentId)
+                  setCardPreviewNotice(false)
+                  setCardPdfStatus('idle')
+                }}
+                onStart={() => void startCardDemo()}
+                onRetry={() => void startCardDemo()}
+              />
+              {cardDemoEnabled && <p className="card-preview-notice">개발용 데모 · 예시 PDF 및 합성 분석 결과 (실제 API 미연결)</p>}
+              {cardPreviewNotice && (
+                <p className="card-preview-notice" role="status">
+                  카드 분석은 API 연동 후 이용할 수 있습니다. 현재는 UI 미리보기입니다.
+                </p>
+              )}
+              {isDragging && <p className="card-preview-notice">이곳에 PDF 파일을 놓아주세요.</p>}
+              {screenState === 'error' && (
+                <div className="document-processing-error" role="alert">
+                  <strong>문서를 처리하지 못했습니다.</strong>
+                  <span>{errorMessage}</span>
+                  <button className="secondary-button" type="button" onClick={openFilePicker}>다시 시도</button>
+                </div>
+              )}
             </div>
           )}
 
