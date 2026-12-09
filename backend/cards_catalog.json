@@ -1,0 +1,32 @@
+[
+  {
+    "card_id": "kb-my-wesh",
+    "name": "KB국민 My WE:SH 카드",
+    "pdf_url": "https://img2.kbcard.com/obj/card/download/09923__prdctOpmn_20241230.pdf"
+  },
+
+  {
+    "card_id": "hana-moving",
+    "name": "하나 MOVING 카드",
+    "pdf_url": "https://m.hanacard.co.kr/leaflet/15/15729_20260608.pdf"
+  },
+
+  {
+    "card_id": "hyundai-m",
+    "name": "현대카드 M",
+    "pdf_url": "https://www.hyundaicard.com/upload/card/M%20%EC%83%81%ED%92%88%20%EA%B0%80%EC%9D%B4%EB%93%9C%EB%B6%81.pdf"
+  },
+
+  {
+     "card_id": "bc-hidden",
+    "name": "BC 바로 케이뱅크 히든카드",
+    "pdf_url": "https://www.bccard.com/down/individual/customer/105000.pdf"
+  },
+
+  {
+     "card_id": "lotte-loca15",
+    "name": "롯데 LOCA LIKIT 1.5",
+    "pdf_url": "https://image.lottecard.co.kr/UploadFiles/cardProvisionPath/2026-A00004_20260424_10001.pdf"
+  }
+
+]

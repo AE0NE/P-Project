@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import unicodedata
 import uuid
 from typing import Literal
 
@@ -187,8 +188,14 @@ def receive_result(
             raise HTTPException(409, "실패 처리된 분석 요청입니다. 새 분석을 요청해 주세요.")
         doc_id = job["document_id"]
         document = find_document(doc_id)
-        if payload.source_file and payload.source_file != document["original_filename"]:
-            raise HTTPException(422, "업로드된 PDF와 추출 결과의 source_file이 다릅니다.")
+        if payload.source_file and (
+        unicodedata.normalize("NFC", payload.source_file)
+        != unicodedata.normalize("NFC", document["original_filename"])
+        ):
+         raise HTTPException(
+            422,
+            "업로드된 PDF와 추출 결과의 source_file이 다릅니다."
+        )
         # 원문 범위 검증은 DB 저장 전에 모두 수행합니다.
         for span in payload.spans:
             if payload.text[span.start:span.end] != span.text:

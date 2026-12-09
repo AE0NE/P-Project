@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Path as ApiPath, Query
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -29,6 +30,14 @@ app = FastAPI(
         "document_id=문서, analysis_id=분석 요청, run_id=추출 실행입니다."
     ),
     openapi_tags=API_TAGS,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -551,3 +560,89 @@ app.include_router(analysis_router)
 # DOCUMENT_REVIEW_STEP4
 from document_review_routes import router as document_review_router
 app.include_router(document_review_router)
+
+# 카드 선택 -> 공식 PDF 다운로드 -> pdf_ready
+from card_routes import router as card_router
+app.include_router(card_router)
+
+# PERQO_MODEL_BRIDGE_V1
+from model_bridge_routes import router as model_bridge_router
+app.include_router(model_bridge_router)
+
+# PERQO_MODEL_REVIEW_DB_ROUTER
+from model_review_routes import router as model_review_router
+app.include_router(model_review_router)
+
+
+# PERQO_MAIN_SWAGGER_ONLY_V2
+# Swagger/OpenAPI documentation grouping. All actual API routes stay unchanged.
+# This block intentionally lives in main.py; swagger_groups.py is not imported.
+from fastapi.openapi.utils import get_openapi as _perqo_get_openapi
+
+_PERQO_GROUPS = [
+    {"name": "01. 카드 선택 및 공식 PDF 확보", "description": "카드 목록, 카드 선택, 공식 PDF 다운로드 및 조회"},
+    {"name": "02. AI 모델 실행 및 결과 조회", "description": "카드 PDF 모델 분석 실행과 저장된 모델 결과 조회"},
+    {"name": "03. 카드 검토 저장 및 CSV", "description": "AI 모델 결과 검토·수정 저장, CSV 다운로드"},
+    {"name": "04. 기존 PDF 업로드 및 문서 조회", "description": "기존 수동 PDF 업로드 및 원본 문서 조회 (유지)"},
+    {"name": "05. 기존 분석 요청 및 비교", "description": "기존 분석 요청·결과 확인·비교 API (유지)"},
+    {"name": "06. 기존 검토 및 이력 (호환)", "description": "이전 검토·이력 및 CSV API (유지)"},
+    {"name": "07. 서버 상태", "description": "백엔드 상태 확인"},
+]
+
+
+def _perqo_group_index(path: str, method: str) -> int:
+    """Tag final OpenAPI operations by path AND HTTP method, not old route tags."""
+    method = method.upper()
+    if path in {"/api/cards", "/api/runs", "/api/runs/{run_id}/pdf"}:
+        return 1
+    if path in {"/api/runs/{run_id}/predict", "/api/runs/{run_id}/model-result"}:
+        return 2
+    if path in {"/api/runs/{run_id}/csv"}:
+        return 3
+    if path == "/api/runs/{run_id}/reviews":
+        return 6 if method == "POST" else 3
+    if path in {"/api/documents", "/api/documents/{document_id}", "/api/documents/{document_id}/pdf"}:
+        return 4
+    if path in {
+        "/api/documents/{document_id}/reviews",
+        "/api/documents/{document_id}/csv",
+        "/api/runs/{run_id}/reviews/{revision}",
+        "/api/runs/{run_id}/reviews/{revision}/export.csv",
+    }:
+        return 6
+    if path == "/health":
+        return 7
+    return 5
+
+
+app.openapi_tags = _PERQO_GROUPS
+app.description = (
+    "카드 선택 → 공식 PDF 확보 → AI 모델 분석 → 사용자 검토·수정 → DB 저장 및 "
+    "CSV 내보내기를 지원합니다. 기존 PDF 직접 업로드와 이전 분석·검토 API도 유지합니다."
+)
+
+
+def _perqo_openapi():
+    """Build and cache one authoritative schema after all routers were registered."""
+    if app.openapi_schema is not None:
+        return app.openapi_schema
+    schema = _perqo_get_openapi(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        routes=app.routes,
+        tags=_PERQO_GROUPS,
+    )
+    schema["tags"] = _PERQO_GROUPS
+    valid_methods = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+    for path, methods in schema.get("paths", {}).items():
+        for method, operation in methods.items():
+            if method.lower() in valid_methods and isinstance(operation, dict):
+                group = _perqo_group_index(path, method)
+                operation["tags"] = [_PERQO_GROUPS[group - 1]["name"]]
+    app.openapi_schema = schema
+    return schema
+
+
+app.openapi_schema = None
+app.openapi = _perqo_openapi
