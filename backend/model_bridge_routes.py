@@ -127,23 +127,40 @@ def _call_model(pdf_bytes: bytes) -> dict:
 
 
 def _flat_conditions(result: dict) -> list[dict]:
-    conditions = []
-    for page in result.get("pages", []):
-        if not isinstance(page, dict):
-            continue
-        for condition in page.get("conditions", []):
-            if not isinstance(condition, dict):
+    raw = result.get("conditions")
+
+    # 기존 모델 형식도 지원
+    if not isinstance(raw, list):
+        raw = []
+        for page in result.get("pages", []):
+            if not isinstance(page, dict):
                 continue
-            kind = condition.get("kind")
-            conditions.append({
-                "id": condition.get("id"), "kind": kind,
-                "type": LABEL_MAP.get(kind), "text": condition.get("text"),
-                "page": condition.get("page", page.get("page")),
-                "section": condition.get("section"),
-                "evidence": condition.get("evidence", []),
-                "source_status": condition.get("status"),
-            })
+            for condition in page.get("conditions", []):
+                if isinstance(condition, dict):
+                    raw.append({
+                        **condition,
+                        "page": condition.get("page", page.get("page")),
+                    })
+
+    conditions = []
+    for condition in raw:
+        if not isinstance(condition, dict):
+            continue
+
+        kind = condition.get("kind")
+        conditions.append({
+            "id": condition.get("id"),
+            "kind": kind,
+            "type": condition.get("type") or LABEL_MAP.get(kind),
+            "text": condition.get("text"),
+            "page": condition.get("page"),
+            "section": condition.get("section"),
+            "evidence": condition.get("evidence", []),
+            "source_status": condition.get("status"),
+        })
+
     return conditions
+
 
 
 def _store(document_id: str, result: dict) -> None:
