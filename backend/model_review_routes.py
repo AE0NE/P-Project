@@ -22,7 +22,7 @@ from pdf_routes import DB_PATH
 
 router = APIRouter(tags=["10. 카드 모델 검토 저장 및 CSV"])
 
-ReviewStatus = Literal["검토 전", "검토 필요", "검토 완료"]
+ReviewStatus = Literal["검토 전", "검토 완료"]
 ValueStatus = Literal["known", "none", "unverified"]
 
 
@@ -101,16 +101,24 @@ def _model_items(conditions: list[dict]) -> list[dict]:
 def _merge_saved(items: list[dict], latest) -> list[dict]:
     if latest is None:
         return items
+
     try:
         saved_items = json.loads(latest["items_json"])
         saved = {int(item["index"]): item for item in saved_items}
     except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
         raise HTTPException(500, "검토 이력 JSON에 오류가 있습니다.") from exc
+
     for item in items:
         previous = saved.get(item["index"])
+
         if previous is not None:
             for field in ("reviewed_value", "review_status", "value_status"):
                 item[field] = previous[field]
+
+            # 기존 검토 필요 상태를 검토 전으로 통합
+            if item["review_status"] == "검토 필요":
+                item["review_status"] = "검토 전"
+
     return items
 
 
