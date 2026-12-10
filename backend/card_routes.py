@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import sqlite3
 import uuid
 from pathlib import Path
@@ -18,6 +20,7 @@ from pdf_routes import DB_PATH, UPLOAD_DIR, MAX_PDF_BYTES, prepare_schema, get_p
 
 router = APIRouter(tags=["08. 카드 선택 및 공식 PDF 확보"])
 CATALOG_PATH = Path(__file__).resolve().parent / "cards_catalog.json"
+LOCAL_PDF_DIR = Path(__file__).resolve().parent / "local_data" / "card_pdfs"
 DOWNLOAD_TIMEOUT_SECONDS = 20
 
 
@@ -37,19 +40,33 @@ def _catalog() -> dict[str, dict[str, str]]:
             raise ValueError("카드 목록은 배열이어야 합니다.")
         cards = {}
         for item in data:
-            card_id, name, url = item["card_id"], item["name"], item["pdf_url"]
-            if not all(isinstance(x, str) and x.strip() for x in (card_id, name, url)):
-                raise ValueError("카드 정보가 비어 있습니다.")
-            parsed = urlparse(url)
-            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-                raise ValueError(f"공식 PDF URL은 HTTPS 주소여야 합니다: {card_id}")
+            if not isinstance(item, dict):
+                raise ValueError("카드 설정 형식 오류")
+            card_id, name = item.get("card_id"), item.get("name")
+            url, pdf_file = item.get("pdf_url"), item.get("pdf_file")
+            if not all(isinstance(x, str) and x.strip() for x in (card_id, name)):
+                raise ValueError("카드 ID 또는 이름이 비어 있습니다.")
+            if (url is None) == (pdf_file is None):
+                raise ValueError(f"pdf_url과 pdf_file 중 정확히 하나만 지정해야 합니다: {card_id}")
+            card = {"card_id": card_id, "name": name}
+            if url is not None:
+                if not isinstance(url, str) or not url.strip():
+                    raise ValueError(f"공식 PDF URL이 비어 있습니다: {card_id}")
+                parsed = urlparse(url)
+                if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                    raise ValueError(f"공식 PDF URL은 HTTPS 주소여야 합니다: {card_id}")
+                card["pdf_url"] = url
+            else:
+                # Read only pre-staged files from the backend-owned folder.
+                if not isinstance(pdf_file, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.pdf", pdf_file):
+                    raise ValueError(f"올바르지 않은 로컬 PDF 파일명: {card_id}")
+                card["pdf_file"] = pdf_file
             if card_id in cards:
                 raise ValueError(f"중복 카드 ID: {card_id}")
-            cards[card_id] = {"card_id": card_id, "name": name, "pdf_url": url}
+            cards[card_id] = card
         return cards
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise _api_error(503, "CARD_CATALOG_ERROR", "서버 카드 목록 설정을 확인해 주세요.") from exc
-
+        raise _api_error(503, "CARD_CATALOG_ERROR", "서버 카드 목록 설정을 확인해주세요.") from exc
 
 def _prepare_run_schema() -> None:
     prepare_schema()  # 기존 documents 컬럼 추가 및 DB 존재 확인
@@ -124,6 +141,28 @@ def _download_pdf(url: str, destination: Path) -> None:
 
 
 
+def _copy_local_pdf(filename: str, destination: Path) -> None:
+    """Validate and copy a configured, pre-staged PDF; never open arbitrary user paths."""
+    source = LOCAL_PDF_DIR / filename
+    try:
+        if source.is_symlink() or not source.is_file():
+            raise _api_error(503, "LOCAL_PDF_MISSING", "서버에 등록된 카드 PDF 파일이 없습니다.")
+        size = source.stat().st_size
+        if size > MAX_PDF_BYTES:
+            raise _api_error(413, "PDF_TOO_LARGE", "PDF 크기가 30MB를 초과합니다.")
+        with source.open("rb") as pdf:
+            if pdf.read(5) != b"%PDF-":
+                raise _api_error(422, "INVALID_PDF", "저장된 파일이 PDF 형식이 아닙니다.")
+            pdf.seek(max(0, size - 2048))
+            if b"%%EOF" not in pdf.read():
+                raise _api_error(422, "INVALID_PDF", "저장된 PDF 파일이 불완전합니다.")
+        shutil.copyfile(source, destination)
+    except HTTPException:
+        raise
+    except OSError as exc:
+        raise _api_error(500, "LOCAL_PDF_READ_FAILED", "저장된 PDF 파일을 읽을 수 없습니다.") from exc
+
+
 @router.get("/api/cards", summary="선택 가능한 카드 목록 조회")
 def get_cards():
     # 공식 PDF 주소는 프런트에 노출하지 않고 백엔드에서만 관리합니다.
@@ -146,7 +185,12 @@ def create_card_pdf_run(payload: CardRequest):
     pdf_path = UPLOAD_DIR / stored_filename
 
     try:
-        _download_pdf(card["pdf_url"], temporary_path)
+        if "pdf_url" in card:
+            _download_pdf(card["pdf_url"], temporary_path)
+            source_ref = card["pdf_url"]
+        else:
+            _copy_local_pdf(card["pdf_file"], temporary_path)
+            source_ref = f"local://card-pdfs/{card['pdf_file']}"
         os.replace(temporary_path, pdf_path)
         with sqlite3.connect(DB_PATH, timeout=10) as conn:
             conn.execute("PRAGMA foreign_keys = ON")
@@ -160,7 +204,7 @@ def create_card_pdf_run(payload: CardRequest):
                 INSERT INTO card_pdf_runs
                     (run_id, document_id, card_id, card_name, source_url, status)
                 VALUES (?, ?, ?, ?, ?, 'pdf_ready')
-            """, (run_id, document_id, card["card_id"], card["name"], card["pdf_url"]))
+            """, (run_id, document_id, card["card_id"], card["name"], source_ref))
             conn.commit()
     except HTTPException:
         temporary_path.unlink(missing_ok=True)
